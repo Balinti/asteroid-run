@@ -1,0 +1,843 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Asteroid Run — Hyper-Casual Space Hopper</title>
+<meta name="description" content="Tap to hop. Don't fall. Collect amber crystals to cool your satellite before it burns up. How far can you run? Free, instant-play, no download.">
+<meta name="keywords" content="hyper casual game, space game, tap to play, browser game, asteroid, free online game, mobile game">
+<meta property="og:title" content="Asteroid Run — Can you beat my score?">
+<meta property="og:description" content="Auto-running satellite, crumbling asteroids, amber crystals. Tap to hop. Instant play — no download.">
+<meta property="og:image" content="https://balinti.github.io/asteroid-run/preview.png">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://balinti.github.io/asteroid-run/">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Asteroid Run — Beat my score!">
+<meta name="twitter:description" content="Hop across crumbling asteroids. Collect amber crystals. How far can you run?">
+<meta name="twitter:image" content="https://balinti.github.io/asteroid-run/preview.png">
+<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+body {
+  background:#000;
+  display:flex;
+  justify-content:center;
+  align-items:center;
+  min-height:100vh;
+  overflow:hidden;
+  font-family:'Courier New',monospace;
+}
+#wrap {
+  position:relative;
+  width:420px;
+  height:750px;
+  max-width:100vw;
+  max-height:100vh;
+}
+canvas {
+  display:block;
+  width:100%;
+  height:100%;
+  touch-action:none;
+  cursor:pointer;
+}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c"></canvas></div>
+<script>
+// ── Canvas / DPR setup ────────────────────────────────
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const LW = 420, LH = 750;
+
+function resize() {
+  const scale = Math.min(window.innerWidth / LW, window.innerHeight / LH, 1);
+  const wrap = document.getElementById('wrap');
+  wrap.style.width  = (LW * scale) + 'px';
+  wrap.style.height = (LH * scale) + 'px';
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width  = LW * dpr;
+  canvas.height = LH * dpr;
+  canvas.style.width  = (LW * scale) + 'px';
+  canvas.style.height = (LH * scale) + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+resize();
+window.addEventListener('resize', resize);
+
+// ── Constants ─────────────────────────────────────────
+const SAT_X   = 90;    // fixed horizontal pos
+const SAT_W   = 24;
+const SAT_H   = 14;
+const PLAT_Y  = 560;   // platform top y
+const PLAT_H  = 12;
+const GRAVITY = 0.52;  // px/frame²  (applied as * dt * 60)
+const HOP_VY  = -11.5; // px/frame  normal hop
+const SKM_VY  = -6.5;  // px/frame  double-tap skim
+const TRAIL   = 8;
+const FPS     = 60;
+
+// ── State ────────────────────────────────────────────
+let STATE = 'START'; // START | PLAYING | GAMEOVER | HOLD
+let score = 0, best = 0, dailyBest = 0, deathCount = 0;
+let holdTimer = 0;
+let challenge = 0;
+let lastTime = 0;
+let bgHue = 240;
+
+// ── Scores ────────────────────────────────────────────
+function loadScores() {
+  best = parseInt(localStorage.getItem('ar2_best') || '0');
+  const td = new Date().toDateString();
+  const d  = JSON.parse(localStorage.getItem('ar2_daily') || '{"d":"","s":0}');
+  dailyBest = d.d === td ? d.s : 0;
+  challenge = parseInt(new URLSearchParams(location.search).get('challenge') || '0');
+}
+function saveScores() {
+  if (score > best) { best = score; localStorage.setItem('ar2_best', best); }
+  const td = new Date().toDateString();
+  if (score > dailyBest) {
+    dailyBest = score;
+    localStorage.setItem('ar2_daily', JSON.stringify({ d: td, s: dailyBest }));
+  }
+}
+
+// ── Parallax asteroids (pre-computed shapes) ──────────
+const LAYERS = [
+  { speed: 0.3, items: [] },
+  { speed: 0.7, items: [] },
+  { speed: 1.3, items: [] },
+];
+function makeAsteroid(x, y, r) {
+  const pts = [];
+  const n = 7;
+  for (let i = 0; i < n; i++) {
+    const a = Math.PI * 2 * i / n;
+    const dr = r * (0.6 + Math.random() * 0.4);
+    pts.push([Math.cos(a) * dr, Math.sin(a) * dr]);
+  }
+  return { x, y, r, pts, rot: Math.random() * Math.PI * 2, rotV: (Math.random() - 0.5) * 0.015 };
+}
+function initAsteroids() {
+  const counts = [22, 13, 7];
+  LAYERS.forEach((layer, li) => {
+    layer.items = [];
+    const baseR = [2.5, 4, 7][li];
+    for (let i = 0; i < counts[li]; i++) {
+      layer.items.push(makeAsteroid(Math.random() * LW, Math.random() * (LH - 120), baseR + Math.random() * baseR));
+    }
+  });
+}
+
+// ── Satellite ────────────────────────────────────────
+const sat = {
+  x: SAT_X, y: PLAT_Y - SAT_H,
+  vy: 0, onGround: false,
+  heat: 0.15,
+  trailX: [], trailY: [],
+  hue: 200, bobT: 0,
+  alive: true,
+};
+
+// ── Platforms ─────────────────────────────────────────
+let plats = [];
+let scrollSpd = 3; // px/frame
+
+function df() { // difficulty factor 0→3+
+  if (score < 15)  return 0;
+  if (score < 35)  return (score - 15) / 20;
+  if (score < 60)  return 1 + (score - 35) / 25;
+  if (score < 100) return 2 + (score - 60) / 40;
+  return 3 + (score - 100) / 60;
+}
+
+function mkPlat(x) {
+  const d = df();
+  const pw  = Math.max(52, 115 - d * 20);
+  const gap = 26 + d * 22;
+  const isCrumble = d > 0.4 && Math.random() < Math.min(0.35, 0.1 + d * 0.08);
+  const isGhost   = d > 2.2 && Math.random() < 0.18;
+  const isMoving  = d > 1.4 && Math.random() < 0.22;
+  const hasCrystal = Math.random() < (d < 1 ? 0.9 : 0.55);
+  const crystals = hasCrystal ? [{ rx: pw * (0.25 + Math.random() * 0.5), collected: false }] : [];
+  return {
+    x, w: pw, gap,
+    crumble: isCrumble,  crumbleTimer: 1.5, crumbling: false,
+    ghost: isGhost,
+    moving: isMoving, moveDir: 1, moveAmp: 28, moveOriginX: x, moveT: Math.random() * Math.PI * 2,
+    crystals,
+    scored: false,
+  };
+}
+
+function initPlats() {
+  plats = [];
+  // wide safe start platform
+  plats.push({
+    x: -20, w: 220, gap: 30,
+    crumble: false, crumbleTimer: 99, crumbling: false,
+    ghost: false,
+    moving: false, moveDir: 1, moveAmp: 0, moveOriginX: -20, moveT: 0,
+    crystals: [{ rx: 100, collected: false }],
+    scored: false,
+  });
+  let rx = 230;
+  while (rx < LW + 500) {
+    const p = mkPlat(rx);
+    plats.push(p);
+    rx += p.w + p.gap;
+  }
+}
+
+// ── Particles & float texts ────────────────────────────
+let parts = [];
+let floats = [];
+
+function puff(x, y, n, hue, vMag, maxLife, type) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.PI * 2 * i / n + Math.random() * 0.4;
+    const s = vMag * (0.7 + Math.random() * 0.6);
+    parts.push({ x, y, vx: Math.cos(a)*s, vy: Math.sin(a)*s - vMag*0.3, life:1, ml:maxLife, r: 2+Math.random()*2, hue, type });
+  }
+}
+function ring(x, y, hue) {
+  parts.push({ x, y, life:1, ml:0.45, r:6, gr:28, hue, type:'ring' });
+}
+function landBurst(x, y) { puff(x, y, 8, 30+Math.random()*20, 2.5, 0.35, 'spark'); }
+function crystalBurst(x, y) {
+  puff(x, y, 6, 45, 1.8, 0.55, 'spark');
+  ring(x, y, 45);
+  floats.push({ x, y:y-8, text:'+COOL', life:1, vy:-1.4, hue:45 });
+}
+function nearMiss(x, y) {
+  puff(x, y, 5, 200, 2.2, 0.38, 'spark');
+  floats.push({ x, y:y-8, text:'CLOSE!', life:1, vy:-1.2, hue:200 });
+}
+function deathShards(x, y) {
+  for (let i = 0; i < 12; i++) {
+    const a = Math.PI * 2 * i / 12 + Math.random() * 0.3;
+    const s = 3 + Math.random() * 4;
+    parts.push({ x, y, vx:Math.cos(a)*s, vy:Math.sin(a)*s-2.5, life:1, ml:1.2,
+                 r:3+Math.random()*4, hue:30+Math.random()*30, type:'shard',
+                 rot:Math.random()*Math.PI*2, rotV:(Math.random()-0.5)*0.25 });
+  }
+}
+function crumbleDust(x, y, w) {
+  for (let i = 0; i < 7; i++) {
+    parts.push({ x:x+Math.random()*w, y, vx:(Math.random()-0.5)*2, vy:-Math.random()*2-0.5,
+                 life:1, ml:0.55, r:2+Math.random()*2, hue:40, type:'dust' });
+  }
+}
+
+// ── Screen shake ──────────────────────────────────────
+let shk = 0, shkT = 0;
+function shake(amt, dur) { if (amt > shk) { shk = amt; shkT = dur; } }
+
+// ── Milestone ─────────────────────────────────────────
+const MILE = [10, 25, 50, 100, 200];
+let mileIdx = 0, mileText = '', mileT = 0;
+let streakGaps = 0, streakMult = 1;
+
+function checkMile() {
+  if (mileIdx < MILE.length && score >= MILE[mileIdx]) {
+    mileText = 'STREAK: ' + score + '!';
+    mileT = 0.85;
+    mileIdx++;
+  }
+}
+
+// ── Input ─────────────────────────────────────────────
+let tapQ = false, lastTap = 0, isDouble = false;
+
+function onInput() {
+  if (STATE === 'START') { STATE = 'PLAYING'; return; }
+  if (STATE === 'GAMEOVER') { restartGame(); return; }
+  if (STATE === 'HOLD') { if (holdTimer <= 0) restartGame(); return; }
+  if (STATE === 'PLAYING') {
+    const now = performance.now();
+    isDouble = (now - lastTap) < 230;
+    lastTap = now;
+    tapQ = true;
+  }
+}
+
+canvas.addEventListener('pointerdown', onInput);
+document.addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code === 'Enter') { e.preventDefault(); onInput(); }
+});
+
+// ── Init / restart ────────────────────────────────────
+function initGame() {
+  score = 0;
+  sat.x = SAT_X; sat.y = PLAT_Y - SAT_H;
+  sat.vy = 0; sat.onGround = false;
+  sat.heat = 0.15; sat.alive = true;
+  sat.trailX = []; sat.trailY = [];
+  sat.hue = 200; sat.bobT = 0;
+  parts = []; floats = [];
+  shk = 0; shkT = 0;
+  scrollSpd = 3;
+  mileIdx = 0; mileText = ''; mileT = 0;
+  streakGaps = 0; streakMult = 1;
+  bgHue = 240;
+  initPlats();
+}
+
+function restartGame() {
+  initGame();
+  STATE = 'PLAYING';
+  if (navigator.vibrate) navigator.vibrate([30]);
+}
+
+function triggerDeath() {
+  if (!sat.alive) return;
+  sat.alive = false;
+  deathShards(sat.x + SAT_W/2, sat.y + SAT_H/2);
+  shake(6, 0.22);
+  if (navigator.vibrate) navigator.vibrate([80]);
+  saveScores();
+  deathCount++;
+  if (deathCount % 5 === 0) { STATE = 'HOLD'; holdTimer = 2.5; }
+  else STATE = 'GAMEOVER';
+  if (score >= best && score > 0) tryShare();
+}
+
+function tryShare() {
+  const url = location.href.split('?')[0] + '?challenge=' + score;
+  if (navigator.share) {
+    navigator.share({ title:'Asteroid Run', text:`I survived ${score} platforms — can you beat me?`, url }).catch(()=>{});
+  }
+}
+
+// ── Update ────────────────────────────────────────────
+function update(dt) {
+  // clamp dt
+  if (dt > 0.05) dt = 0.05;
+  const f = dt * FPS; // frame-equivalent scalar
+
+  bgHue += dt * 1.2;
+
+  // Parallax
+  LAYERS.forEach(layer => {
+    layer.items.forEach(a => {
+      a.x -= layer.speed * scrollSpd * f / FPS * FPS * dt; // = layer.speed * scrollSpd * dt * FPS / FPS... simplify:
+      // movement per frame = layer.speed * scrollSpd, frame = dt*60
+      // so: layer.speed * scrollSpd * dt * 60 / 60 ... just use dt for per-second:
+    });
+  });
+  // Fix: cleaner parallax scroll
+  LAYERS.forEach(layer => {
+    layer.items.forEach(a => {
+      a.rot += a.rotV;
+    });
+  });
+
+  if (STATE === 'HOLD') {
+    updateParticles(dt);
+    return;
+  }
+  if (STATE !== 'PLAYING') return;
+
+  // Difficulty / scroll
+  scrollSpd = 3 + Math.min(score / 28, 3.5);
+
+  // Hop input
+  if (tapQ) {
+    tapQ = false;
+    if (sat.onGround || sat.vy > -2) {
+      sat.vy = isDouble ? SKM_VY : HOP_VY;
+      sat.onGround = false;
+    }
+  }
+
+  // Satellite physics
+  sat.vy += GRAVITY * f;
+  sat.y  += sat.vy * f;
+  sat.bobT += dt;
+
+  // Trail
+  sat.trailX.unshift(sat.x);
+  sat.trailY.unshift(sat.y);
+  if (sat.trailX.length > TRAIL) { sat.trailX.pop(); sat.trailY.pop(); }
+  sat.hue = (sat.hue + dt * 35) % 360;
+
+  // Heat
+  const heatRate = 0.045 + df() * 0.013; // fills per second
+  sat.heat += heatRate * dt;
+  if (sat.heat >= 1) { triggerDeath(); return; }
+
+  sat.onGround = false;
+
+  // Platform update
+  for (let i = plats.length - 1; i >= 0; i--) {
+    const p = plats[i];
+
+    // Scroll
+    const dx = scrollSpd * f;
+    p.x -= dx;
+    p.moveOriginX -= dx;
+
+    // Moving oscillation
+    if (p.moving) {
+      p.moveT += dt * 1.8;
+      p.x = p.moveOriginX + Math.sin(p.moveT) * p.moveAmp;
+    }
+
+    // Crumble countdown
+    if (p.crumbling) {
+      p.crumbleTimer -= dt;
+      if (p.crumbleTimer <= 0) {
+        crumbleDust(p.x, PLAT_Y, p.w);
+        shake(1.5, 0.12);
+        plats.splice(i, 1);
+        continue;
+      }
+    }
+
+    // Crystals scroll with platform
+    // (rx is relative offset, absolute = p.x + rx)
+
+    // Score
+    if (!p.scored && p.x + p.w < SAT_X) {
+      p.scored = true;
+      score++;
+      scrollSpd = 3 + Math.min(score / 28, 3.5);
+      checkMile();
+    }
+
+    // Remove off-screen
+    if (p.x + p.w < -20) { plats.splice(i, 1); }
+  }
+
+  // Generate ahead
+  let rm = plats.reduce((m, p) => Math.max(m, p.x + p.w), 0);
+  while (rm < LW + 500) {
+    const last = plats[plats.length - 1];
+    const np = mkPlat(last.x + last.w + last.gap);
+    plats.push(np);
+    rm = np.x + np.w;
+  }
+
+  // Collisions: sat vs platforms
+  for (const p of plats) {
+    const satBot = sat.y + SAT_H;
+    const prevBot = satBot - sat.vy * f;
+    if (sat.vy >= 0 &&
+        prevBot <= PLAT_Y + 3 &&
+        satBot  >= PLAT_Y - 3 &&
+        sat.x + SAT_W - 4 > p.x &&
+        sat.x + 4 < p.x + p.w) {
+
+      // Near-miss on edges
+      const leftGap  = sat.x - p.x;
+      const rightGap = (p.x + p.w) - (sat.x + SAT_W);
+      if ((leftGap > 0 && leftGap < 9) || (rightGap > 0 && rightGap < 9)) {
+        nearMiss(sat.x + SAT_W/2, PLAT_Y);
+        score += 2;
+      }
+
+      sat.y = PLAT_Y - SAT_H;
+      sat.vy = 0;
+      sat.onGround = true;
+      landBurst(sat.x + SAT_W/2, PLAT_Y);
+      shake(2, 0.07);
+
+      if (p.ghost && !p.crumbling) { p.crumbling = true; p.crumbleTimer = 0.3; }
+      if (p.crumble && !p.crumbling) { p.crumbling = true; p.crumbleTimer = 1.5; shake(1.5, 0.25); }
+      if (p.crumbling && p.crumbleTimer < 0.6) shake(1.2, 0.04);
+      break;
+    }
+  }
+
+  // Crystal collection
+  for (const p of plats) {
+    const cx_base = p.x;
+    for (const c of p.crystals) {
+      if (c.collected) continue;
+      const cx = cx_base + c.rx;
+      const cy = PLAT_Y - 16;
+      if (sat.x < cx + 10 && sat.x + SAT_W > cx - 10 &&
+          sat.y < cy + 10 && sat.y + SAT_H > cy - 10) {
+        c.collected = true;
+        sat.heat = Math.max(0, sat.heat - 0.24);
+        crystalBurst(cx, cy);
+        shake(1, 0.06);
+      }
+    }
+  }
+
+  // Fall death
+  if (sat.y > LH + 60) { triggerDeath(); return; }
+
+  // Particles / floats
+  updateParticles(dt);
+  for (let i = floats.length - 1; i >= 0; i--) {
+    const ft = floats[i];
+    ft.y += ft.vy;
+    ft.life -= dt * 1.8;
+    if (ft.life <= 0) floats.splice(i, 1);
+  }
+
+  // Shake decay
+  if (shkT > 0) { shkT -= dt; if (shkT <= 0) shk = 0; }
+
+  // Milestone timer
+  if (mileT > 0) mileT -= dt;
+
+  // Streak
+  streakMult = streakGaps >= 20 ? 3 : streakGaps >= 10 ? 2 : 1;
+}
+
+function updateParticles(dt) {
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i];
+    p.life -= dt / p.ml;
+    if (p.life <= 0) { parts.splice(i, 1); continue; }
+    if (p.type !== 'ring') {
+      p.x += p.vx;
+      p.y += p.vy;
+      if (p.type === 'shard' || p.type === 'dust') p.vy += 0.18;
+      if (p.type === 'shard') p.rot += p.rotV;
+    } else {
+      p.r += p.gr * dt;
+    }
+  }
+}
+
+// ── Parallax scroll (fix the double-call above) ────────
+function scrollParallax(dt) {
+  LAYERS.forEach(layer => {
+    layer.items.forEach(a => {
+      a.x -= layer.speed * scrollSpd * dt;
+      if (a.x < -15) a.x += LW + 30;
+    });
+  });
+}
+
+// ── Draw ──────────────────────────────────────────────
+function draw() {
+  const sx = shk > 0 ? (Math.random()-0.5)*shk*2 : 0;
+  const sy = shk > 0 ? (Math.random()-0.5)*shk*2 : 0;
+  ctx.save();
+  ctx.translate(sx, sy);
+
+  // Nebula background
+  const bg = ctx.createLinearGradient(0, 0, 0, LH);
+  bg.addColorStop(0,   `hsl(${bgHue%360}, 55%, 7%)`);
+  bg.addColorStop(0.5, `hsl(${(bgHue+35)%360}, 45%, 4%)`);
+  bg.addColorStop(1,   `hsl(${(bgHue+70)%360}, 40%, 9%)`);
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, LW, LH);
+
+  // Parallax asteroids
+  LAYERS.forEach((layer, li) => {
+    const alpha = [0.12, 0.22, 0.38][li];
+    ctx.fillStyle = `rgba(190,190,210,${alpha})`;
+    layer.items.forEach(a => {
+      ctx.save();
+      ctx.translate(a.x, a.y);
+      ctx.rotate(a.rot);
+      ctx.beginPath();
+      a.pts.forEach((pt, k) => k === 0 ? ctx.moveTo(pt[0], pt[1]) : ctx.lineTo(pt[0], pt[1]));
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    });
+  });
+
+  // Particles (behind)
+  parts.forEach(p => { if (p.type === 'dust' || p.type === 'ring') drawPart(p); });
+
+  // Challenge ghost line
+  if (challenge > 0 && score < challenge) {
+    ctx.strokeStyle = 'rgba(100,200,255,0.25)';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([6,6]);
+    ctx.beginPath(); ctx.moveTo(0, PLAT_Y - SAT_H - 5); ctx.lineTo(LW, PLAT_Y - SAT_H - 5);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = 'rgba(100,200,255,0.5)';
+    ctx.font = '11px Courier New'; ctx.textAlign = 'right';
+    ctx.fillText('TARGET: ' + challenge, LW - 10, PLAT_Y - SAT_H - 8);
+  }
+
+  // Platforms
+  plats.forEach(p => {
+    let pr = 95, pg = 115, pb = 155;
+    if (p.crumbling) {
+      const t = Math.max(0, Math.min(1, 1 - p.crumbleTimer / 1.5));
+      pr = Math.round(95  + t * 160);
+      pg = Math.round(115 - t * 75);
+      pb = Math.round(155 - t * 130);
+      // warning flicker
+      if (p.crumbleTimer > 0.3) ctx.globalAlpha = 0.75 + 0.25 * Math.sin(Date.now() * 0.018);
+    }
+    if (p.ghost) ctx.globalAlpha = 0.5;
+
+    ctx.fillStyle = `rgb(${pr},${pg},${pb})`;
+    ctx.fillRect(p.x, PLAT_Y, p.w, PLAT_H);
+    ctx.fillStyle = 'rgba(255,255,255,0.13)';
+    ctx.fillRect(p.x, PLAT_Y, p.w, 2);
+    ctx.globalAlpha = 1;
+
+    // Crystals
+    p.crystals.forEach(c => {
+      if (c.collected) return;
+      const cx = p.x + c.rx, cy = PLAT_Y - 16;
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.fillStyle = 'hsl(45,100%,62%)';
+      ctx.shadowColor = 'hsl(45,100%,60%)'; ctx.shadowBlur = 10;
+      ctx.beginPath();
+      ctx.moveTo(0, -7); ctx.lineTo(6, 0); ctx.lineTo(0, 7); ctx.lineTo(-6, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.restore();
+    });
+  });
+
+  // Satellite trail
+  for (let i = sat.trailX.length - 1; i >= 0; i--) {
+    const a = ((TRAIL - i) / TRAIL) * 0.35;
+    const h = (sat.hue + i * 18) % 360;
+    const r = SAT_W * 0.35 * ((TRAIL - i) / TRAIL);
+    ctx.fillStyle = `hsla(${h},100%,60%,${a})`;
+    ctx.beginPath();
+    ctx.arc(sat.trailX[i] + SAT_W/2, sat.trailY[i] + SAT_H/2, r, 0, Math.PI*2);
+    ctx.fill();
+  }
+
+  // Satellite body
+  if (sat.alive) {
+    const bob = sat.onGround ? Math.sin(sat.bobT * 4.5) * 1.5 : 0;
+    const sy2 = sat.y + bob;
+
+    ctx.fillStyle = `hsl(${sat.hue},75%,65%)`;
+    ctx.beginPath();
+    ctx.ellipse(sat.x + SAT_W/2, sy2 + SAT_H/2, SAT_W/2, SAT_H/2, 0, 0, Math.PI*2);
+    ctx.fill();
+
+    // Solar panels
+    ctx.fillStyle = `hsl(${(sat.hue+180)%360},55%,45%)`;
+    ctx.fillRect(sat.x - 11, sy2 + SAT_H/2 - 3, 11, 6);
+    ctx.fillRect(sat.x + SAT_W,   sy2 + SAT_H/2 - 3, 11, 6);
+    // Panel highlights
+    ctx.fillStyle = 'rgba(255,255,255,0.2)';
+    ctx.fillRect(sat.x - 11, sy2 + SAT_H/2 - 3, 11, 2);
+    ctx.fillRect(sat.x + SAT_W,   sy2 + SAT_H/2 - 3, 11, 2);
+
+    // Afterburner
+    if (STATE === 'PLAYING') {
+      ctx.fillStyle = `hsla(${(sat.hue+50)%360},100%,70%,0.85)`;
+      ctx.beginPath();
+      ctx.ellipse(sat.x - 2, sy2 + SAT_H/2, 4, 2.5, 0, 0, Math.PI*2);
+      ctx.fill();
+    }
+  }
+
+  // Particles (front)
+  parts.forEach(p => { if (p.type !== 'dust' && p.type !== 'ring') drawPart(p); });
+
+  // Float texts
+  floats.forEach(ft => {
+    ctx.globalAlpha = Math.max(0, ft.life);
+    ctx.fillStyle = `hsl(${ft.hue},100%,60%)`;
+    ctx.font = 'bold 13px Courier New'; ctx.textAlign = 'center';
+    ctx.fillText(ft.text, ft.x, ft.y);
+  });
+  ctx.globalAlpha = 1;
+
+  drawHUD();
+
+  // Milestone flash
+  if (mileT > 0) {
+    ctx.globalAlpha = Math.min(1, mileT / 0.25);
+    ctx.fillStyle = 'hsl(45,100%,62%)';
+    ctx.font = 'bold 22px Courier New'; ctx.textAlign = 'center';
+    ctx.fillText(mileText, LW/2, LH/2 - 55);
+    ctx.globalAlpha = 1;
+  }
+
+  // Streak vignette
+  if (streakGaps >= 5) {
+    const va = Math.min(0.28, (streakGaps - 5) / 25);
+    const vg = ctx.createRadialGradient(LW/2, LH/2, LH*0.28, LW/2, LH/2, LH*0.72);
+    vg.addColorStop(0, 'rgba(0,0,0,0)');
+    vg.addColorStop(1, `rgba(200,150,0,${va})`);
+    ctx.fillStyle = vg; ctx.fillRect(0, 0, LW, LH);
+  }
+  if (streakMult > 1) {
+    ctx.fillStyle = 'hsl(45,100%,65%)';
+    ctx.font = 'bold 15px Courier New'; ctx.textAlign = 'center';
+    ctx.fillText(`×${streakMult} SCORE`, LW/2, 78);
+  }
+
+  // State overlays
+  if      (STATE === 'START')    drawStart();
+  else if (STATE === 'GAMEOVER') drawGameOver();
+  else if (STATE === 'HOLD')     drawHold();
+
+  ctx.restore();
+}
+
+function drawPart(p) {
+  ctx.globalAlpha = Math.max(0, p.life);
+  if (p.type === 'ring') {
+    ctx.strokeStyle = `hsl(${p.hue},100%,60%)`;
+    ctx.lineWidth = 2;
+    ctx.globalAlpha = Math.max(0, p.life) * 0.55;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI*2); ctx.stroke();
+  } else if (p.type === 'shard') {
+    ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(p.rot);
+    ctx.fillStyle = `hsl(${p.hue},100%,60%)`;
+    ctx.fillRect(-p.r/2, -p.r/2, p.r, p.r);
+    ctx.restore();
+  } else {
+    ctx.fillStyle = `hsl(${p.hue},100%,60%)`;
+    ctx.beginPath(); ctx.arc(p.x, p.y, Math.max(0.1, p.r * p.life), 0, Math.PI*2); ctx.fill();
+  }
+  ctx.globalAlpha = 1; ctx.lineWidth = 1;
+}
+
+function drawHUD() {
+  // Score
+  ctx.fillStyle = 'rgba(0,0,0,0.45)';
+  ctx.fillRect(8, 8, 118, 38);
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 24px Courier New'; ctx.textAlign = 'left';
+  ctx.fillText(score, 18, 34);
+  ctx.font = '11px Courier New'; ctx.fillStyle = 'rgba(255,255,255,0.45)';
+  ctx.fillText('BEST:' + best, 65, 34);
+
+  // Heat meter
+  const mw = 105, mh = 10, mx = LW - mw - 10, my = 12;
+  ctx.fillStyle = 'rgba(0,0,0,0.5)';
+  ctx.fillRect(mx-2, my-2, mw+4, mh+4);
+  const hh = sat.heat;
+  const heatHue = hh < 0.5 ? 120 - hh * 2 * 120 : 60 - (hh - 0.5) * 2 * 60;
+  const pulse = hh > 0.78 ? 0.65 + 0.35 * Math.abs(Math.sin(Date.now() * 0.008)) : 1;
+  ctx.fillStyle = `hsl(${heatHue},100%,${48*pulse}%)`;
+  ctx.fillRect(mx, my, mw * hh, mh);
+  ctx.strokeStyle = 'rgba(255,255,255,0.28)'; ctx.lineWidth = 1;
+  ctx.strokeRect(mx, my, mw, mh);
+  ctx.fillStyle = 'rgba(255,255,255,0.55)';
+  ctx.font = '9px Courier New'; ctx.textAlign = 'right';
+  ctx.fillText('HEAT', mx - 4, my + mh);
+
+  // Daily best
+  ctx.fillStyle = 'rgba(255,200,50,0.65)';
+  ctx.font = '10px Courier New'; ctx.textAlign = 'left';
+  ctx.fillText('TODAY: ' + dailyBest, 10, LH - 10);
+}
+
+function drawStart() {
+  ctx.fillStyle = 'rgba(0,0,0,0.52)';
+  ctx.fillRect(0, 0, LW, LH);
+
+  ctx.fillStyle = `hsl(${bgHue%360},80%,72%)`;
+  ctx.font = 'bold 44px Courier New'; ctx.textAlign = 'center';
+  ctx.fillText('ASTEROID', LW/2, LH/2 - 55);
+  ctx.fillText('RUN',      LW/2, LH/2 - 5);
+
+  ctx.fillStyle = 'rgba(255,255,255,0.7)';
+  ctx.font = '15px Courier New';
+  ctx.fillText('TAP TO HOP — DON\'T FALL', LW/2, LH/2 + 38);
+  ctx.fillStyle = 'hsl(45,100%,65%)';
+  ctx.font = '12px Courier New';
+  ctx.fillText('collect crystals to cool your satellite', LW/2, LH/2 + 62);
+
+  const p = 0.6 + 0.4 * Math.abs(Math.sin(Date.now() * 0.0035));
+  ctx.globalAlpha = p;
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 18px Courier New';
+  ctx.fillText('TAP TO PLAY', LW/2, LH/2 + 108);
+  ctx.globalAlpha = 1;
+
+  if (best > 0) {
+    ctx.fillStyle = 'rgba(255,255,255,0.4)';
+    ctx.font = '12px Courier New';
+    ctx.fillText('BEST: ' + best + '   TODAY: ' + dailyBest, LW/2, LH/2 + 135);
+  }
+}
+
+function drawGameOver() {
+  ctx.fillStyle = 'rgba(0,0,0,0.62)';
+  ctx.fillRect(0, 0, LW, LH);
+
+  ctx.fillStyle = `hsl(${sat.hue},80%,70%)`;
+  ctx.font = 'bold 30px Courier New'; ctx.textAlign = 'center';
+  ctx.fillText('CRASHED', LW/2, LH/2 - 80);
+
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 56px Courier New';
+  ctx.fillText(score, LW/2, LH/2 - 20);
+
+  ctx.font = '13px Courier New'; ctx.fillStyle = 'rgba(255,255,255,0.55)';
+  ctx.fillText('BEST: ' + best + '   TODAY: ' + dailyBest, LW/2, LH/2 + 20);
+
+  if (score > 0 && score >= best) {
+    ctx.fillStyle = 'hsl(45,100%,65%)'; ctx.font = 'bold 16px Courier New';
+    ctx.fillText('✦ NEW BEST ✦', LW/2, LH/2 + 48);
+  }
+
+  const p = 0.55 + 0.45 * Math.abs(Math.sin(Date.now() * 0.005));
+  ctx.globalAlpha = p;
+  ctx.fillStyle = '#fff'; ctx.font = '16px Courier New';
+  ctx.fillText('TAP TO RETRY', LW/2, LH/2 + 82);
+  ctx.globalAlpha = 1;
+
+  ctx.fillStyle = 'rgba(255,200,50,0.85)'; ctx.font = 'bold 13px Courier New';
+  ctx.fillText('SHARE YOUR SCORE', LW/2, LH/2 + 110);
+}
+
+function drawHold() {
+  ctx.fillStyle = 'rgba(0,0,0,0.72)';
+  ctx.fillRect(0, 0, LW, LH);
+
+  ctx.fillStyle = `hsl(${sat.hue},80%,70%)`;
+  ctx.font = 'bold 28px Courier New'; ctx.textAlign = 'center';
+  ctx.fillText('CRASHED', LW/2, LH/2 - 88);
+
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 58px Courier New';
+  ctx.fillText(score, LW/2, LH/2 - 25);
+
+  ctx.font = '13px Courier New'; ctx.fillStyle = 'rgba(255,255,255,0.55)';
+  ctx.fillText('BEST: ' + best + '   TODAY: ' + dailyBest, LW/2, LH/2 + 18);
+
+  // Countdown bar
+  const prog = Math.max(0, holdTimer / 2.5);
+  const bx = LW/2 - 80;
+  ctx.fillStyle = 'rgba(255,255,255,0.12)';
+  ctx.fillRect(bx, LH/2 + 42, 160, 8);
+  ctx.fillStyle = `hsl(${bgHue%360},80%,58%)`;
+  ctx.fillRect(bx, LH/2 + 42, 160 * (1 - prog), 8);
+
+  ctx.fillStyle = 'rgba(255,255,255,0.45)'; ctx.font = '12px Courier New';
+  ctx.fillText('retry in ' + Math.ceil(holdTimer) + '…', LW/2, LH/2 + 68);
+}
+
+// ── Main loop ─────────────────────────────────────────
+function loop(ts) {
+  const dt = Math.min((ts - lastTime) / 1000, 0.05);
+  lastTime = ts;
+
+  if (STATE === 'HOLD') {
+    holdTimer -= dt;
+    if (holdTimer <= 0) { holdTimer = 0; STATE = 'GAMEOVER'; }
+  }
+
+  scrollParallax(dt);
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+
+// ── Boot ──────────────────────────────────────────────
+loadScores();
+initAsteroids();
+initGame();
+requestAnimationFrame(ts => { lastTime = ts; requestAnimationFrame(loop); });
+</script>
+</body>
+</html>
